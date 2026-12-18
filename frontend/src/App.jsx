@@ -2,7 +2,33 @@ import React,{useEffect,useMemo,useState} from 'react';
 import {Film,Clapperboard,Users,SlidersHorizontal,FolderOpen,Save,Download,Upload,Plus,Trash2,Copy,RefreshCw,Play,CheckCircle2,AlertCircle,Image as ImageIcon,ChevronRight,Settings,FileJson, WandSparkles} from 'lucide-react';
 const API='http://127.0.0.1:8000';
 const blank=()=>({id:crypto.randomUUID(),title:'Untitled project',story:'',duration_minutes:2,scene_count:8,resolution:'1080p',visual_style:'Cinematic photorealism',character_bible:'',character_lock:true,clip_count:3,clip_seconds:6,characters:[],scenes:[],references:[],created_at:new Date().toISOString()});
-async function request(path,options={}){const r=await fetch(API+path,options);const data=await r.json().catch(()=>({}));if(!r.ok)throw new Error(data.detail||`Request failed (${r.status})`);return data;}
+function readableError(detail){
+ if(typeof detail==='string') return detail;
+ if(Array.isArray(detail)) return detail.map(item=>{
+  if(typeof item==='string') return item;
+  if(item&&typeof item==='object'){
+   const where=Array.isArray(item.loc)?item.loc.filter(x=>x!=='body').join(' → '):'';
+   const why=item.msg||item.message||item.error;
+   return [where,why].filter(Boolean).join(': ')||JSON.stringify(item);
+  }
+  return String(item);
+ }).join('\n');
+ if(detail&&typeof detail==='object') return detail.message||detail.error||detail.msg||JSON.stringify(detail,null,2);
+ return detail==null?'':String(detail);
+}
+async function request(path,options={}){
+ let response;
+ try{response=await fetch(API+path,options);}
+ catch(error){throw new Error(`Cannot reach the backend at ${API}. Make sure the backend window is running. ${error.message||''}`);}
+ const raw=await response.text();
+ let data={};
+ if(raw){try{data=JSON.parse(raw);}catch{data={detail:raw};}}
+ if(!response.ok){
+  const detail=readableError(data.detail??data.error??data.message);
+  throw new Error(detail||`Request failed (${response.status} ${response.statusText})`);
+ }
+ return data;
+}
 function App(){
  const [project,setProject]=useState(blank),[tab,setTab]=useState('Story'),[busy,setBusy]=useState(false),[message,setMessage]=useState(''),[health,setHealth]=useState({}),[saved,setSaved]=useState([]),[workflow,setWorkflow]=useState({positive_node_id:'',positive_input_key:'text',negative_node_id:'',negative_input_key:'text',image_node_id:'',image_input_key:'image',workflow:null}),[selectedImage,setSelectedImage]=useState('');
  const [models,setModels]=useState([]),[model,setModel]=useState('qwen3:8b'),[savedOpen,setSavedOpen]=useState(false);
@@ -11,7 +37,7 @@ function App(){
  const scenes=project.scenes||[];
  function update(k,v){setProject(p=>({...p,[k]:v}));}
  function updateScene(id,k,v){setProject(p=>({...p,scenes:(p.scenes||[]).map(s=>s.id===id?{...s,[k]:v}:s)}));}
- async function run(fn,success){setBusy(true);setMessage('');try{await fn();if(success)setMessage(success);}catch(e){setMessage(e.message||String(e));}finally{setBusy(false);}}
+ async function run(fn,success){setBusy(true);setMessage('');try{await fn();if(success)setMessage(success);}catch(e){setMessage(readableError(e?.message||e)||'An unexpected error occurred. Check the backend terminal for details.');}finally{setBusy(false);}}
  async function analyze(){await run(async()=>{const d=await request('/api/analyze',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({story:project.story,duration_minutes:Number(project.duration_minutes),scene_count:Number(project.scene_count),visual_style:project.visual_style,resolution:project.resolution,character_bible:project.character_bible})});setProject(p=>({...p,title:d.title||p.title,logline:d.logline,genre:d.genre,characters:d.characters||[],scenes:(d.scenes||[]).map(s=>({...s,clips:s.clips||[]}))}));setTab('Scenes');},'Story analyzed and scenes created.');}
  async function makeClips(scene){await run(async()=>{const d=await request('/api/generate-clips',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({scene,story:project.story,character_bible:project.character_bible,clip_count:Number(project.clip_count),clip_seconds:Number(project.clip_seconds),visual_style:project.visual_style,resolution:project.resolution,character_lock:project.character_lock})});setProject(p=>({...p,scenes:(p.scenes||[]).map(s=>s.id===scene.id?{...s,clips:d.clips}:s)}));setTab('Prompts');},`Generated prompts for ${scene.title}.`);}
  async function uploadFiles(files){await run(async()=>{const arr=[...files];if(project.references.length+arr.length>10)throw new Error('Maximum 10 reference images.');const uploaded=[];for(const f of arr){const fd=new FormData();fd.append('file',f);const d=await request('/api/references',{method:'POST',body:fd});uploaded.push({...d,name:f.name});}update('references',[...project.references,...uploaded]);},'Reference images uploaded.');}
