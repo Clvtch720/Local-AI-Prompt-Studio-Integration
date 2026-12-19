@@ -51,7 +51,7 @@ async def ollama_chat(
     num_predict: int = 4096,
     temperature: float = 0.25,
 ) -> Any:
-    """Call Ollama with repetition controls and a bounded retry for repeat-limit aborts."""
+    """Call Ollama with bounded retries for generation and transport failures."""
     attempts = [
         {'temperature': temperature, 'repeat_penalty': 1.15, 'repeat_last_n': 128, 'num_predict': num_predict},
         {'temperature': 0.15, 'repeat_penalty': 1.25, 'repeat_last_n': 192, 'num_predict': max(2048, min(num_predict, 4096))},
@@ -99,6 +99,17 @@ async def ollama_chat(
                 last_error = 'Ollama request timed out. Try fewer scenes or a smaller review workload.'
                 if attempt_no == len(attempts):
                     raise HTTPException(504, last_error) from exc
+            except httpx.TransportError as exc:
+                # ReadError / RemoteProtocolError can occur when Ollama closes
+                # the connection while returning a large, non-streaming response.
+                # Retry using the progressively smaller token budgets above.
+                last_error = (
+                    f'Ollama connection was interrupted while reading the response '
+                    f'({type(exc).__name__}). The request will be retried with a '
+                    f'smaller output budget.'
+                )
+                if attempt_no == len(attempts):
+                    raise HTTPException(502, last_error) from exc
     raise HTTPException(502, last_error or 'Ollama generation failed after retries.')
 
 @app.get('/api/health')
