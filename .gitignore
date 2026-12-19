@@ -4,5 +4,4 @@ node_modules/
 __pycache__/
 backend/data/references/*
 backend/data/projects/*
-backend/data/comfyui_config.json
 dist/

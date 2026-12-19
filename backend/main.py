@@ -17,10 +17,8 @@ PROJECTS = DATA / 'projects'
 for folder in (REFS, PROJECTS): folder.mkdir(parents=True, exist_ok=True)
 OLLAMA_URL = os.getenv('OLLAMA_URL', 'http://127.0.0.1:11434').rstrip('/')
 OLLAMA_MODEL = os.getenv('OLLAMA_MODEL', 'qwen3:8b')
-COMFYUI_URL = os.getenv('COMFYUI_URL', 'http://127.0.0.1:8188').rstrip('/')
-CONFIG_PATH = DATA / 'comfyui_config.json'
 
-app = FastAPI(title='Local AI Video Prompt Studio API', version='1.0.0')
+app = FastAPI(title='FrameForge FreeVideo Prompt Studio API', version='2.0.0')
 app.add_middleware(CORSMiddleware, allow_origins=['http://localhost:5173','http://127.0.0.1:5173','http://localhost:4173'], allow_credentials=True, allow_methods=['*'], allow_headers=['*'])
 
 class AnalyzeRequest(BaseModel):
@@ -44,21 +42,6 @@ class ClipsRequest(BaseModel):
 
 class ProjectRequest(BaseModel):
     project: dict[str, Any]
-
-class WorkflowConfig(BaseModel):
-    positive_node_id: str = ''
-    positive_input_key: str = 'text'
-    negative_node_id: str = ''
-    negative_input_key: str = 'text'
-    image_node_id: str = ''
-    image_input_key: str = 'image'
-    workflow: dict[str, Any] | None = None
-
-class QueueRequest(BaseModel):
-    positive_prompt: str
-    negative_prompt: str = ''
-    workflow: dict[str, Any] | None = None
-    image_filename: str | None = None
 
 async def ollama_chat(
     system: str,
@@ -120,20 +103,16 @@ async def ollama_chat(
 
 @app.get('/api/health')
 async def health():
-    checks = {'backend': True, 'ollama': False, 'comfyui': False}
+    checks = {'backend': True, 'ollama': False}
     try:
         async with httpx.AsyncClient(timeout=3) as c:
             r = await c.get(f'{OLLAMA_URL}/api/tags'); checks['ollama'] = r.is_success
-    except Exception: pass
-    try:
-        async with httpx.AsyncClient(timeout=3) as c:
-            r = await c.get(f'{COMFYUI_URL}/system_stats'); checks['comfyui'] = r.is_success
     except Exception: pass
     return checks
 
 @app.get('/api/settings')
 async def settings():
-    return {'ollama_url': OLLAMA_URL, 'ollama_model': OLLAMA_MODEL, 'comfyui_url': COMFYUI_URL}
+    return {'ollama_url': OLLAMA_URL, 'ollama_model': OLLAMA_MODEL}
 
 @app.get('/api/models')
 async def models():
@@ -314,12 +293,16 @@ Return JSON with scores for every dimension, issues array using severity, scene_
 @app.post('/api/generate-clips')
 async def generate_clips(req: ClipsRequest):
     lock = '''STRICT CHARACTER LOCK: preserve each character's exact identity and appearance across every clip: same face, facial structure, age, skin tone, eye color, hairstyle, hair color, body proportions, and especially the EXACT same clothing, colors, fabrics, layers, shoes and accessories. Do not redesign, replace, add, remove, or recolor garments. No wardrobe variation. Maintain screen direction and scene continuity.''' if req.character_lock else 'Maintain reasonable continuity with the character bible and scene.'
-    system = 'You are an expert AI video prompt engineer. Return valid JSON only. Produce clear, directly usable text-to-video prompts. Do not invent visual changes that conflict with the story.'
-    prompt = f'''Create EXACTLY {req.clip_count} sequential video clip prompts for this scene. Each clip is {req.clip_seconds} seconds. Visual style: {req.visual_style}. Resolution: {req.resolution}.\n{lock}\nCHARACTER BIBLE:\n{req.character_bible}\nSTORY:\n{req.story}\nSCENE:\n{json.dumps(req.scene, ensure_ascii=False)}\nReturn JSON: {{"clips":[{{"id":"clip-1","clip_number":1,"title":"...","duration_seconds":{req.clip_seconds},"positive_prompt":"...","negative_prompt":"...","camera_motion":"...","continuity":"..."}}]}}. Make clip action progress naturally from one to the next. Every positive prompt must restate important character identity and exact outfit details instead of saying 'same as before'.'''
+    system = 'You are an expert MiniMax H3 / FreeVideo video prompt engineer. Return valid JSON only. Produce concrete, visually specific prompts optimized for a locally run text-to-video model. Describe one continuous shot/action per clip, clear subject motion, camera behavior, environment, lighting and temporal progression. Do not invent visual changes that conflict with the story.'
+    prompt = f'''Create EXACTLY {req.clip_count} sequential video clip prompts for this scene. Preferred clip length is {req.clip_seconds} seconds, but choose a DIFFERENT duration for each clip when the action requires it. Choose content-driven durations from 4 to 15 seconds; do not force equal lengths. Keep the sum of clip durations as close as practical to the scene's duration_seconds, without padding or cutting essential action. Visual style: {req.visual_style}. Resolution: {req.resolution}.\n{lock}\nCHARACTER BIBLE:\n{req.character_bible}\nSTORY:\n{req.story}\nSCENE:\n{json.dumps(req.scene, ensure_ascii=False)}\nReturn JSON: {{"clips":[{{"id":"clip-1","clip_number":1,"title":"...","duration_seconds":8,"positive_prompt":"...","negative_prompt":"...","camera_motion":"...","continuity":"..."}}]}}. duration_seconds must be an integer from 4 to 15 selected for this clip's action, not copied mechanically from the preferred length. Make clip action progress naturally from one to the next. Every positive prompt must restate important character identity and exact outfit details instead of saying 'same as before'.'''
     data = await ollama_chat(system, prompt)
     clips = data.get('clips', [])
     if len(clips) != req.clip_count: raise HTTPException(502, f'Model returned {len(clips)} clips; requested {req.clip_count}. Retry.')
-    for i, clip in enumerate(clips, 1): clip.setdefault('id', str(uuid.uuid4())); clip['clip_number'] = i
+    for i, clip in enumerate(clips, 1):
+        clip.setdefault('id', str(uuid.uuid4()))
+        clip['clip_number'] = i
+        try: clip['duration_seconds'] = max(4, min(15, int(round(float(clip.get('duration_seconds', req.clip_seconds))))))
+        except (TypeError, ValueError): clip['duration_seconds'] = max(4, min(15, req.clip_seconds))
     return {'clips': clips}
 
 @app.post('/api/references')
@@ -371,49 +354,6 @@ async def delete_project(project_id: str):
     path=PROJECTS/f'{Path(project_id).name}.json'
     if path.exists(): path.unlink()
     return {'ok':True}
-
-@app.get('/api/comfyui/config')
-async def get_workflow_config():
-    if CONFIG_PATH.exists(): return json.loads(CONFIG_PATH.read_text('utf-8'))
-    return WorkflowConfig().model_dump()
-
-@app.put('/api/comfyui/config')
-async def save_workflow_config(config: WorkflowConfig):
-    CONFIG_PATH.write_text(json.dumps(config.model_dump(),indent=2),'utf-8')
-    return {'ok':True}
-
-@app.post('/api/comfyui/queue')
-async def queue_comfy(req: QueueRequest):
-    config = json.loads(CONFIG_PATH.read_text('utf-8')) if CONFIG_PATH.exists() else {}
-    workflow = req.workflow or config.get('workflow')
-    if not workflow: raise HTTPException(400,'No ComfyUI API workflow configured. Import your workflow JSON in Settings first.')
-    workflow = json.loads(json.dumps(workflow))
-    pos_id, pos_key = config.get('positive_node_id'), config.get('positive_input_key','text')
-    neg_id, neg_key = config.get('negative_node_id'), config.get('negative_input_key','text')
-    if not pos_id or str(pos_id) not in workflow: raise HTTPException(400,'Positive prompt node ID is missing or not found in the workflow configuration.')
-    try: workflow[str(pos_id)]['inputs'][pos_key] = req.positive_prompt
-    except Exception: raise HTTPException(400,f'Positive prompt input {pos_key} was not found in node {pos_id}.')
-    if neg_id:
-        try: workflow[str(neg_id)]['inputs'][neg_key] = req.negative_prompt
-        except Exception: raise HTTPException(400,f'Negative prompt input {neg_key} was not found in node {neg_id}.')
-    if req.image_filename:
-        image_id=config.get('image_node_id'); image_key=config.get('image_input_key','image')
-        if not image_id: raise HTTPException(400,'An image was selected but no image node is configured.')
-        local=REFS/Path(req.image_filename).name
-        if not local.exists(): raise HTTPException(404,'Selected reference image not found.')
-        try:
-            async with httpx.AsyncClient(timeout=60) as c:
-                with local.open('rb') as f:
-                    up=await c.post(f'{COMFYUI_URL}/upload/image',files={'image':(local.name,f,'application/octet-stream')},data={'type':'input','overwrite':'true'})
-                up.raise_for_status(); uploaded=up.json()['name']
-            workflow[str(image_id)]['inputs'][image_key]=uploaded
-        except httpx.HTTPStatusError as e: raise HTTPException(502,f'ComfyUI image upload failed: {e.response.text[:300]}')
-        except Exception as e: raise HTTPException(502,f'ComfyUI image upload failed: {e}')
-    try:
-        async with httpx.AsyncClient(timeout=30) as c:
-            r=await c.post(f'{COMFYUI_URL}/prompt',json={'prompt':workflow}); r.raise_for_status(); return r.json()
-    except httpx.ConnectError as e: raise HTTPException(503,f'Cannot connect to ComfyUI at {COMFYUI_URL}.') from e
-    except httpx.HTTPStatusError as e: raise HTTPException(502,f'ComfyUI rejected the workflow: {e.response.text[:500]}') from e
 
 if __name__ == '__main__':
     import uvicorn
