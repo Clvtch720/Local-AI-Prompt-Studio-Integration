@@ -60,22 +60,63 @@ class QueueRequest(BaseModel):
     workflow: dict[str, Any] | None = None
     image_filename: str | None = None
 
-async def ollama_chat(system: str, prompt: str, json_mode: bool = True) -> Any:
-    payload = {'model': OLLAMA_MODEL, 'stream': False, 'messages': [{'role':'system','content':system},{'role':'user','content':prompt}], 'options': {'temperature':0.45}}
-    if json_mode: payload['format'] = 'json'
-    try:
-        async with httpx.AsyncClient(timeout=240) as client:
-            response = await client.post(f'{OLLAMA_URL}/api/chat', json=payload)
-            response.raise_for_status()
-            content = response.json().get('message',{}).get('content','')
-    except httpx.ConnectError as exc:
-        raise HTTPException(503, f'Cannot connect to Ollama at {OLLAMA_URL}. Start Ollama and try again.') from exc
-    except httpx.HTTPStatusError as exc:
-        raise HTTPException(exc.response.status_code, f'Ollama error: {exc.response.text[:500]}') from exc
-    if not json_mode: return content
-    try: return json.loads(content)
-    except json.JSONDecodeError as exc:
-        raise HTTPException(502, f'Ollama returned invalid JSON. Try a different model or simplify the request. Output: {content[:400]}') from exc
+async def ollama_chat(
+    system: str,
+    prompt: str,
+    json_mode: bool = True,
+    *,
+    num_predict: int = 4096,
+    temperature: float = 0.25,
+) -> Any:
+    """Call Ollama with repetition controls and a bounded retry for repeat-limit aborts."""
+    attempts = [
+        {'temperature': temperature, 'repeat_penalty': 1.15, 'repeat_last_n': 128, 'num_predict': num_predict},
+        {'temperature': 0.15, 'repeat_penalty': 1.25, 'repeat_last_n': 192, 'num_predict': max(2048, min(num_predict, 4096))},
+        {'temperature': 0.1, 'repeat_penalty': 1.3, 'repeat_last_n': 256, 'num_predict': 2048},
+    ]
+    last_error = None
+    async with httpx.AsyncClient(timeout=300) as client:
+        for attempt_no, options in enumerate(attempts, 1):
+            payload = {
+                'model': OLLAMA_MODEL,
+                'stream': False,
+                'messages': [{'role': 'system', 'content': system}, {'role': 'user', 'content': prompt}],
+                'options': options,
+            }
+            if json_mode:
+                payload['format'] = 'json'
+            try:
+                response = await client.post(f'{OLLAMA_URL}/api/chat', json=payload)
+                if response.is_error:
+                    body = response.text[:1200]
+                    last_error = f'Ollama HTTP {response.status_code}: {body}'
+                    repeat_abort = 'repeat limit' in body.lower() or 'prediction aborted' in body.lower()
+                    if repeat_abort and attempt_no < len(attempts):
+                        continue
+                    raise HTTPException(response.status_code, last_error)
+                result = response.json()
+                content = result.get('message', {}).get('content', '')
+                if not content.strip():
+                    last_error = 'Ollama returned an empty response.'
+                    if attempt_no < len(attempts):
+                        continue
+                    raise HTTPException(502, last_error)
+                if not json_mode:
+                    return content
+                try:
+                    return json.loads(content)
+                except json.JSONDecodeError as exc:
+                    last_error = f'Ollama returned invalid JSON: {content[:300]}'
+                    if attempt_no < len(attempts):
+                        continue
+                    raise HTTPException(502, last_error) from exc
+            except httpx.ConnectError as exc:
+                raise HTTPException(503, f'Cannot connect to Ollama at {OLLAMA_URL}. Start Ollama and try again.') from exc
+            except httpx.TimeoutException as exc:
+                last_error = 'Ollama request timed out. Try fewer scenes or a smaller review workload.'
+                if attempt_no == len(attempts):
+                    raise HTTPException(504, last_error) from exc
+    raise HTTPException(502, last_error or 'Ollama generation failed after retries.')
 
 @app.get('/api/health')
 async def health():
@@ -154,7 +195,8 @@ Rules:
 - Make descriptions and actions concrete and filmable.
 
 Return JSON keys: title, logline, genre, estimated_duration_seconds, pacing_note, characters (objects with name, appearance, clothing, hair, accessories, consistency_rules), scenes (EXACTLY {req.scene_count} objects with id, scene_number, title, story_beat, dramatic_purpose, duration_seconds, duration_reason, location, time_of_day, description, action, camera, lighting, mood, characters_present, continuity_notes, transition_from_previous, start_frame_prompt, negative_prompt).'''
-    data = await ollama_chat(system, prompt)
+    initial_budget = max(4096, min(16384, 1200 + req.scene_count * 300))
+    data = await ollama_chat(system, prompt, num_predict=initial_budget, temperature=0.2)
     scenes = data.get('scenes', [])
     if not isinstance(scenes, list) or len(scenes) != req.scene_count:
         count = len(scenes) if isinstance(scenes, list) else 0
@@ -194,7 +236,10 @@ Score each dimension from 0 to 10 using this rubric:
 
 Check carefully for omitted story beats, invented facts, causal gaps, character/wardrobe drift, repeated scenes, confusing scene boundaries, implausible durations, rushed dialogue/action, padded runtime, missing climax/ending, and weak visual descriptions.
 Return JSON: {{"scores":{{{', '.join(json.dumps(k)+': 0' for k in REVIEW_DIMENSIONS)}}},"issues":[{{"severity":"critical|major|minor","scene_numbers":[1],"category":"...","description":"specific defect","suggested_fix":"specific correction"}}],"overall_assessment":"..."}}. Be rigorous and evidence-based.'''
-        latest_review = await ollama_chat(reviewer_system, review_prompt)
+        # Review only the fields needed for editorial checks; avoid resending verbose image prompts.
+        review_scenes = [{k: scene.get(k) for k in ('scene_number','title','story_beat','dramatic_purpose','duration_seconds','duration_reason','location','time_of_day','description','action','characters_present','continuity_notes','transition_from_previous')} for scene in scenes]
+        review_prompt = review_prompt.replace(json.dumps(scenes, ensure_ascii=False), json.dumps(review_scenes, ensure_ascii=False))
+        latest_review = await ollama_chat(reviewer_system, review_prompt, num_predict=1800, temperature=0.15)
         score, dimension_scores, issues = _score_review(latest_review)
         history.append({'round': round_no, 'score': score, 'scores': dimension_scores, 'issue_count': len(issues)})
         if score == 100 or round_no == req.review_rounds:
@@ -215,7 +260,8 @@ REVIEW ISSUES: {json.dumps(issues, ensure_ascii=False)}
 CURRENT SCENES: {json.dumps(scenes, ensure_ascii=False)}
 
 Keep EXACTLY {req.scene_count} scenes. Preserve all story facts and the ending. Improve story fidelity, causal flow, distinct dramatic purpose, pacing, duration fit, continuity and filmability. Use unequal durations where the content requires it. Add/repair story_beat, dramatic_purpose, duration_reason, and transition_from_previous. Return JSON only with key scenes containing the revised scene array. Do not return commentary outside JSON.'''
-        revised = await ollama_chat(revision_system, revision_prompt)
+        revision_budget = max(4096, min(12000, 1000 + req.scene_count * 220))
+        revised = await ollama_chat(revision_system, revision_prompt, num_predict=revision_budget, temperature=0.2)
         revised_scenes = revised.get('scenes', []) if isinstance(revised, dict) else []
         if not isinstance(revised_scenes, list) or len(revised_scenes) != req.scene_count:
             break
@@ -234,11 +280,12 @@ Keep EXACTLY {req.scene_count} scenes. Preserve all story facts and the ending. 
         scenes = revised_scenes
 
     # Audit the final scene version, not an earlier draft.
+    final_review_scenes = [{k: scene.get(k) for k in ('scene_number','title','story_beat','dramatic_purpose','duration_seconds','duration_reason','location','time_of_day','description','action','characters_present','continuity_notes','transition_from_previous')} for scene in scenes]
     final_prompt = f'''Audit this FINAL scene breakdown against the ORIGINAL STORY. Apply the exact rubric and strict scoring rules. Story: {req.story}
 Character bible: {req.character_bible or 'None'}
-Scenes: {json.dumps(scenes, ensure_ascii=False)}
+Scenes: {json.dumps(final_review_scenes, ensure_ascii=False)}
 Return JSON with scores for all dimensions ({', '.join(REVIEW_DIMENSIONS)}), issues array (empty only if no defects remain), and overall_assessment. Be strict; never award 10 without evidence.'''
-    latest_review = await ollama_chat(reviewer_system, final_prompt)
+    latest_review = await ollama_chat(reviewer_system, final_prompt, num_predict=1800, temperature=0.15)
     final_score, final_dimensions, final_issues = _score_review(latest_review)
     data['scenes'] = scenes
     data['estimated_duration_seconds'] = sum(s['duration_seconds'] for s in scenes)
