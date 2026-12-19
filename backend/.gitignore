@@ -4,4 +4,3 @@ __pycache__/
 *.pyc
 data/references/*
 data/projects/*
-data/comfyui_config.json
