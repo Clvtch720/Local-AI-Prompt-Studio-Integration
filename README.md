@@ -103,3 +103,9 @@ Interactive API docs: `http://127.0.0.1:8000/docs`
 - Ollama model quality and context limits affect scene and prompt output. Large stories can take several minutes.
 - The character lock strengthens the prompt instructions; image/video model consistency still depends on the selected workflow, reference conditioning, and model capabilities. Text prompts alone cannot guarantee pixel-identical faces or clothing.
 - ComfyUI must be reachable at the configured URL, and the required custom nodes/models for your video workflow must already be installed.
+
+## Content-driven scene timing (updated)
+
+Scene durations are estimated independently from each scene's content. The model is instructed not to divide the total runtime evenly. Dialogue, emotional beats, suspense, complex action and visual holds can receive more time; simple transitions and brief beats receive less. Each scene includes a timing rationale, and its duration can be edited in the Scenes tab. The total runtime shown is the sum of the scene durations.
+
+The requested project duration is treated as an approximate target. If the story cannot naturally fill that runtime, the app should preserve believable pacing rather than pad scenes artificially.
