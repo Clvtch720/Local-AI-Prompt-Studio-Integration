@@ -12,6 +12,8 @@ The export contains one prompt per line. Each line ends with a duration marker s
 
 - Story-to-scene breakdown with content-driven durations.
 - Independent story/scene quality audit and targeted repair loop.
+- Per-scene issue tracking across rounds: new, persistent, and resolved findings.
+- Repair history panel showing which scene numbers were flagged in each round and which targets were repaired.
 - Character bible with identity and wardrobe consistency instructions.
 - Clip prompt generation with positive and negative guidance.
 - Export all clips as a FreeVideo-ready `.txt` file.
