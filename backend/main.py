@@ -214,94 +214,103 @@ Return JSON keys: title, logline, genre, estimated_duration_seconds, pacing_note
         scene.setdefault('transition_from_previous', '')
 
     history = []
-    reviewer_system = '''You are an independent, exceptionally strict screenplay script supervisor and story editor. You did NOT write the scene breakdown. Your job is to find flaws, not praise it. Return JSON only. Do not give 10/10 for vague, unsupported, incomplete, contradictory, repetitive, or merely plausible work. A score of 10 means no meaningful defect remains in that dimension. Identify concrete problems with scene numbers and explain why they conflict with the supplied story. Do not invent story facts. If no issue exists, use an empty issues array.'''
+    reviewer_system = '''You are an independent, exceptionally strict screenplay script supervisor and story editor. You did not write the scene breakdown. Diagnose defects only; never rewrite scenes during an audit. Return valid JSON only. Score honestly. A 10/10 means no meaningful defect remains. Every issue must identify affected scene numbers, category, evidence from the original story, observed problem, and an exact repair instruction. Do not invent story facts.'''
+    repair_system = '''You are a precise screenplay repair editor. Repair ONLY the supplied target scenes, using the original story as the immutable source of truth. Do not rewrite unaffected scenes or add unsupported story facts. Preserve each target scene's scene_number and id. Preserve exact character identity and wardrobe. Return valid JSON only as {"scenes":[...]} with exactly one repaired scene for each supplied target, in the same order.'''
     latest_review: dict[str, Any] = {}
-    for round_no in range(1, req.review_rounds + 1):
-        review_prompt = f'''Independently audit the story and current scene breakdown.
+    stalled = False
 
-ORIGINAL STORY:
-{req.story}
+    def compact_scene(scene: dict[str, Any]) -> dict[str, Any]:
+        fields = ('scene_number', 'title', 'story_beat', 'dramatic_purpose', 'duration_seconds', 'duration_reason', 'location', 'time_of_day', 'description', 'action', 'characters_present', 'continuity_notes', 'transition_from_previous')
+        return {key: scene.get(key) for key in fields}
 
-CHARACTER BIBLE:
-{req.character_bible or 'No additional character bible supplied.'}
-
+    def audit_prompt(round_no: int) -> str:
+        return f'''AUDIT ROUND {round_no}. Diagnose the current draft against the original story. Do not propose a wholesale rewrite.
+ORIGINAL STORY:\n{req.story}
+CHARACTER BIBLE:\n{req.character_bible or 'No additional character bible supplied.'}
 REQUESTED SCENE COUNT: {req.scene_count}
-TARGET RUNTIME: {target_seconds} seconds (natural pacing takes priority over padding)
+RUNTIME TARGET: {target_seconds} seconds; natural content-driven pacing takes priority.
+CURRENT SCENES:\n{json.dumps([compact_scene(s) for s in scenes], ensure_ascii=False)}
+RUBRIC:\n{json.dumps(REVIEW_DIMENSIONS, ensure_ascii=False)}
+Check story fidelity, causal logic, character/wardrobe consistency, distinct scene purpose, pacing, duration fit, continuity, visual clarity, completeness, and scene distinction. Return JSON with scores for every rubric dimension (0-10), issues array, and overall_assessment. Each issue must contain severity, scene_numbers (one or more valid scene numbers), category, evidence_from_story, observed_problem, and exact_repair_instruction. If no defects remain, return an empty issues array. Do not list preferences as defects.'''
 
-CURRENT SCENES:
-{json.dumps(scenes, ensure_ascii=False)}
-
-Score each dimension from 0 to 10 using this rubric:
-{json.dumps(REVIEW_DIMENSIONS, ensure_ascii=False)}
-
-Check carefully for omitted story beats, invented facts, causal gaps, character/wardrobe drift, repeated scenes, confusing scene boundaries, implausible durations, rushed dialogue/action, padded runtime, missing climax/ending, and weak visual descriptions.
-Return JSON: {{"scores":{{{', '.join(json.dumps(k)+': 0' for k in REVIEW_DIMENSIONS)}}},"issues":[{{"severity":"critical|major|minor","scene_numbers":[1],"category":"...","description":"specific defect","suggested_fix":"specific correction"}}],"overall_assessment":"..."}}. Be rigorous and evidence-based.'''
-        # Review only the fields needed for editorial checks; avoid resending verbose image prompts.
-        review_scenes = [{k: scene.get(k) for k in ('scene_number','title','story_beat','dramatic_purpose','duration_seconds','duration_reason','location','time_of_day','description','action','characters_present','continuity_notes','transition_from_previous')} for scene in scenes]
-        review_prompt = review_prompt.replace(json.dumps(scenes, ensure_ascii=False), json.dumps(review_scenes, ensure_ascii=False))
-        latest_review = await ollama_chat(reviewer_system, review_prompt, num_predict=1800, temperature=0.15)
+    for round_no in range(1, req.review_rounds + 1):
+        latest_review = await ollama_chat(reviewer_system, audit_prompt(round_no), num_predict=2200, temperature=0.1)
         score, dimension_scores, issues = _score_review(latest_review)
-        history.append({'round': round_no, 'score': score, 'scores': dimension_scores, 'issue_count': len(issues)})
-        if score == 100 or round_no == req.review_rounds:
+        history.append({'round': round_no, 'stage': 'diagnosis', 'score': score, 'scores': dimension_scores, 'issue_count': len(issues), 'issues': issues})
+        if score == 100 and not issues:
             break
-        revision_system = '''You are a senior screenplay doctor revising a scene breakdown against a fixed source story. Return valid JSON only. Fix every issue that can be fixed without inventing story facts. Preserve exact scene count and natural content-driven durations. Do not make superficial edits merely to appear improved.'''
-        revision_prompt = f'''Revise the scene breakdown to fix the independent review findings.
-
-ORIGINAL STORY:
-{req.story}
-
-CHARACTER BIBLE:
-{req.character_bible or 'No additional character bible supplied.'}
-
-REVIEW SCORE: {score}/100
-DIMENSION SCORES: {json.dumps(dimension_scores)}
-REVIEW ISSUES: {json.dumps(issues, ensure_ascii=False)}
-
-CURRENT SCENES: {json.dumps(scenes, ensure_ascii=False)}
-
-Keep EXACTLY {req.scene_count} scenes. Preserve all story facts and the ending. Improve story fidelity, causal flow, distinct dramatic purpose, pacing, duration fit, continuity and filmability. Use unequal durations where the content requires it. Add/repair story_beat, dramatic_purpose, duration_reason, and transition_from_previous. Return JSON only with key scenes containing the revised scene array. Do not return commentary outside JSON.'''
-        revision_budget = max(4096, min(12000, 1000 + req.scene_count * 220))
-        revised = await ollama_chat(revision_system, revision_prompt, num_predict=revision_budget, temperature=0.2)
-        revised_scenes = revised.get('scenes', []) if isinstance(revised, dict) else []
-        if not isinstance(revised_scenes, list) or len(revised_scenes) != req.scene_count:
+        affected_numbers = sorted({int(n) for issue in issues if isinstance(issue, dict) for n in (issue.get('scene_numbers') or []) if str(n).isdigit() and 1 <= int(n) <= len(scenes)})
+        if not affected_numbers:
+            stalled = True
+            history[-1]['repair_status'] = 'stopped: reviewer did not identify valid affected scene numbers'
+            break
+        issue_signature = json.dumps({'numbers': affected_numbers, 'issues': issues}, sort_keys=True, ensure_ascii=False)
+        if len(history) > 1 and history[-2].get('issue_signature') == issue_signature:
+            stalled = True
+            history[-1]['repair_status'] = 'stopped: same unresolved diagnosis repeated'
+            break
+        history[-1]['issue_signature'] = issue_signature
+        targets = [s for s in scenes if int(s.get('scene_number', 0)) in affected_numbers]
+        relevant_issues = [issue for issue in issues if isinstance(issue, dict) and any(str(n).isdigit() and int(n) in affected_numbers for n in (issue.get('scene_numbers') or []))]
+        repair_prompt = f'''REPAIR PASS after audit round {round_no}.
+IMMUTABLE ORIGINAL STORY:\n{req.story}
+CHARACTER BIBLE:\n{req.character_bible or 'No additional character bible supplied.'}
+AUDIT FINDINGS (fix these, not imagined issues):\n{json.dumps(relevant_issues, ensure_ascii=False)}
+ONLY THESE SCENES MAY BE CHANGED:\n{json.dumps(targets, ensure_ascii=False)}
+Repair the exact defects. Keep the same number of target scenes, same scene_number and id, and retain sound content. Do not modify other scenes. Keep durations content-driven; do not force equal durations or pad runtime. Return {{"scenes":[repaired target scenes]}} only.'''
+        budget = max(3000, min(9000, 1800 + len(targets) * 900))
+        repaired = await ollama_chat(repair_system, repair_prompt, num_predict=budget, temperature=0.15)
+        repaired_scenes = repaired.get('scenes', []) if isinstance(repaired, dict) else []
+        if not isinstance(repaired_scenes, list) or len(repaired_scenes) != len(targets) or any(not isinstance(s, dict) for s in repaired_scenes):
+            stalled = True
+            history[-1]['repair_status'] = 'stopped: model returned an invalid targeted repair'
             break
         valid = True
-        for i, scene in enumerate(revised_scenes, 1):
-            if not isinstance(scene, dict):
+        for old, new in zip(targets, repaired_scenes):
+            if str(new.get('scene_number')) != str(old.get('scene_number')):
                 valid = False
                 break
-            scene.setdefault('id', scenes[i-1].get('id', str(uuid.uuid4())))
-            scene['scene_number'] = i
-            try: scene['duration_seconds'] = max(1, int(round(float(scene.get('duration_seconds', 1)))))
-            except (TypeError, ValueError): scene['duration_seconds'] = scenes[i-1]['duration_seconds']
-            scene.setdefault('duration_reason', 'Duration estimated from scene content and pacing.')
+            new['id'] = old.get('id', new.get('id', str(uuid.uuid4())))
+            new['scene_number'] = old['scene_number']
+            try:
+                new['duration_seconds'] = max(1, int(round(float(new.get('duration_seconds', old.get('duration_seconds', 1))))))
+            except (TypeError, ValueError):
+                new['duration_seconds'] = old.get('duration_seconds', 1)
+            new.setdefault('duration_reason', old.get('duration_reason', 'Duration estimated from scene content and pacing.'))
         if not valid:
+            stalled = True
+            history[-1]['repair_status'] = 'stopped: repaired scene numbering did not match targets'
             break
-        scenes = revised_scenes
+        replacements = {int(s['scene_number']): s for s in repaired_scenes}
+        scenes = [replacements.get(int(s['scene_number']), s) for s in scenes]
+        history[-1]['repair_status'] = 'targeted repair applied'
+        history[-1]['repaired_scene_numbers'] = affected_numbers
 
-    # Audit the final scene version, not an earlier draft.
-    final_review_scenes = [{k: scene.get(k) for k in ('scene_number','title','story_beat','dramatic_purpose','duration_seconds','duration_reason','location','time_of_day','description','action','characters_present','continuity_notes','transition_from_previous')} for scene in scenes]
-    final_prompt = f'''Audit this FINAL scene breakdown against the ORIGINAL STORY. Apply the exact rubric and strict scoring rules. Story: {req.story}
-Character bible: {req.character_bible or 'None'}
-Scenes: {json.dumps(final_review_scenes, ensure_ascii=False)}
-Return JSON with scores for all dimensions ({', '.join(REVIEW_DIMENSIONS)}), issues array (empty only if no defects remain), and overall_assessment. Be strict; never award 10 without evidence.'''
-    latest_review = await ollama_chat(reviewer_system, final_prompt, num_predict=1800, temperature=0.15)
+    # A fresh final audit is mandatory after the last repair or early stop.
+    final_prompt = f'''FINAL INDEPENDENT VERIFICATION. Audit the final scenes against the immutable original story. Do not assume earlier findings were fixed. Score every dimension strictly.
+ORIGINAL STORY:\n{req.story}
+CHARACTER BIBLE:\n{req.character_bible or 'None'}
+FINAL SCENES:\n{json.dumps([compact_scene(s) for s in scenes], ensure_ascii=False)}
+RUBRIC:\n{json.dumps(REVIEW_DIMENSIONS, ensure_ascii=False)}
+Return JSON with scores for every dimension, issues array using severity, scene_numbers, category, evidence_from_story, observed_problem, exact_repair_instruction, and overall_assessment. Empty issues only if no meaningful defects remain.'''
+    latest_review = await ollama_chat(reviewer_system, final_prompt, num_predict=2200, temperature=0.1)
     final_score, final_dimensions, final_issues = _score_review(latest_review)
+    passed = final_score == 100 and not final_issues and all(int(final_dimensions.get(k, 0)) == 10 for k in REVIEW_DIMENSIONS)
     data['scenes'] = scenes
     data['estimated_duration_seconds'] = sum(s['duration_seconds'] for s in scenes)
     data['quality_review'] = {
-        'score': final_score,
+        'score': 100 if passed else final_score,
         'target_score': 100,
-        'passed': final_score == 100,
+        'passed': passed,
         'dimensions': final_dimensions,
         'issues': final_issues,
         'overall_assessment': latest_review.get('overall_assessment', ''),
-        'rounds_completed': len(history) + 1,
+        'rounds_completed': len(history),
         'history': history,
-        'note': 'This is an Ollama-based editorial assessment, not an objective guarantee. A score below 100 means unresolved issues remain or the reviewer did not validate every rubric dimension at 10/10.'
+        'stalled': stalled,
+        'note': '100/100 is reported only when the final independent audit gives every dimension 10/10 and reports no issues. Repairs are limited to diagnosed scenes; unaffected scenes are preserved. This remains an Ollama-based editorial assessment, not an objective guarantee.'
     }
     return data
-
 @app.post('/api/generate-clips')
 async def generate_clips(req: ClipsRequest):
     lock = '''STRICT CHARACTER LOCK: preserve each character's exact identity and appearance across every clip: same face, facial structure, age, skin tone, eye color, hairstyle, hair color, body proportions, and especially the EXACT same clothing, colors, fabrics, layers, shoes and accessories. Do not redesign, replace, add, remove, or recolor garments. No wardrobe variation. Maintain screen direction and scene continuity.''' if req.character_lock else 'Maintain reasonable continuity with the character bible and scene.'
