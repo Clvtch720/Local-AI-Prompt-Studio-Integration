@@ -103,18 +103,35 @@ async def models():
 
 @app.post('/api/analyze')
 async def analyze(req: AnalyzeRequest):
-    system = '''You are a professional film writer, storyboard artist and AI video prompt engineer. Return valid JSON only. Create a practical scene breakdown. Keep named characters visually consistent. Never change a character's clothing, hair, skin tone, age, facial features, or accessories unless the story explicitly requires a change. Keep scene descriptions filmable and specific.'''
-    prompt = f'''Analyze this story and divide it into EXACTLY {req.scene_count} scenes for a total film duration of {req.duration_minutes} minutes. Style: {req.visual_style}. Resolution: {req.resolution}. Character bible: {req.character_bible or 'Derive from story.'}
+    system = '''You are a professional film writer, editor, storyboard artist and AI video prompt engineer. Return valid JSON only. Create a practical, filmable scene breakdown. Scene duration MUST be content-driven and varied, never divided evenly by scene count. Estimate how long each scene actually needs on screen based on the events, dialogue, action, emotional beats, pauses, transitions and visual complexity. A brief reveal or establishing shot may be short; dialogue, suspense, choreography or a multi-step action may need longer. Do not pad a simple scene just to make durations equal. Keep named characters visually consistent. Never change a character's clothing, hair, skin tone, age, facial features, or accessories unless the story explicitly requires a change. Keep scene descriptions filmable and specific.'''
+    target_seconds = int(round(req.duration_minutes * 60))
+    prompt = f'''Analyze this story and divide it into EXACTLY {req.scene_count} scenes. The requested total runtime is approximately {target_seconds} seconds ({req.duration_minutes} minutes); treat this as a target for the complete film, not a per-scene duration. Style: {req.visual_style}. Resolution: {req.resolution}. Character bible: {req.character_bible or 'Derive from story.'}
 
 STORY:\n{req.story}
 
-Return JSON with keys title, logline, genre, estimated_duration_seconds, characters (array of objects with name, appearance, clothing, hair, accessories, consistency_rules), and scenes (array of EXACTLY {req.scene_count} objects with id, scene_number, title, duration_seconds, location, time_of_day, description, action, camera, lighting, mood, characters_present, continuity_notes, start_frame_prompt, negative_prompt). Allocate scene durations so their sum is close to {int(req.duration_minutes*60)} seconds. Include strong continuity notes and repeat exact wardrobe details where relevant.'''
+CRITICAL DURATION ALLOCATION RULES:
+1. Estimate each scene duration independently from its actual content. Do NOT assign the same duration to every scene and do NOT calculate target runtime divided by scene count.
+2. Give more time to substantial dialogue, emotional reactions, suspense, complex movement, choreography, reveals that need a visual hold, and multi-step actions. Give less time to simple transitions, establishing shots, brief reactions, and straightforward visual beats.
+3. Use plausible screen time. As a rough guide, spoken dialogue usually needs about 2-2.5 words per second, plus natural pauses and reactions. Action duration must allow the described action to be seen clearly rather than rushed.
+4. Make the scene durations meaningfully varied when the story content warrants it. Avoid arbitrary variation: every duration must be justified by the scene.
+5. Include a concise duration_reason for every scene explaining why that amount of screen time is appropriate.
+6. Make the sum of duration_seconds across scenes as close as practical to the requested total of {target_seconds} seconds. If the story's content genuinely cannot fill that runtime without padding, preserve natural pacing and report the realistic estimated_duration_seconds instead of stretching scenes unnaturally.
+7. Use positive integer seconds. Do not make every scene equal just to hit the target. estimated_duration_seconds must equal the sum of the scene durations.
+
+Return JSON with keys title, logline, genre, estimated_duration_seconds, pacing_note, characters (array of objects with name, appearance, clothing, hair, accessories, consistency_rules), and scenes (array of EXACTLY {req.scene_count} objects with id, scene_number, title, duration_seconds, duration_reason, location, time_of_day, description, action, camera, lighting, mood, characters_present, continuity_notes, start_frame_prompt, negative_prompt). Include strong continuity notes and repeat exact wardrobe details where relevant.'''
     data = await ollama_chat(system, prompt)
     scenes = data.get('scenes', [])
     if len(scenes) != req.scene_count: raise HTTPException(502, f'Model returned {len(scenes)} scenes; requested {req.scene_count}. Retry or use a model with stronger instruction following.')
     for i, scene in enumerate(scenes, 1):
         scene.setdefault('id', str(uuid.uuid4())); scene['scene_number'] = i
+        try:
+            scene['duration_seconds'] = max(1, int(round(float(scene.get('duration_seconds', 1)))))
+        except (TypeError, ValueError):
+            scene['duration_seconds'] = 1
+        scene.setdefault('duration_reason', 'Duration estimated from the scene content and pacing.')
     data['scenes'] = scenes
+    # Always report the actual sum of the returned scene timings.
+    data['estimated_duration_seconds'] = sum(s['duration_seconds'] for s in scenes)
     return data
 
 @app.post('/api/generate-clips')
