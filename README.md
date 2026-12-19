@@ -109,3 +109,12 @@ Interactive API docs: `http://127.0.0.1:8000/docs`
 Scene durations are estimated independently from each scene's content. The model is instructed not to divide the total runtime evenly. Dialogue, emotional beats, suspense, complex action and visual holds can receive more time; simple transitions and brief beats receive less. Each scene includes a timing rationale, and its duration can be edited in the Scenes tab. The total runtime shown is the sum of the scene durations.
 
 The requested project duration is treated as an approximate target. If the story cannot naturally fill that runtime, the app should preserve believable pacing rather than pad scenes artificially.
+
+
+## Story quality audit and automatic revision
+
+After the first scene breakdown, the backend now runs a separate, strict Ollama review. It evaluates ten dimensions: story fidelity, causal logic, character consistency, scene purpose, pacing, duration fit, continuity, visual clarity, completeness, and scene distinction. When the review finds problems, Ollama receives the original story, current scenes, and concrete review findings and is asked to revise the scene breakdown. The final scene set is then independently reviewed again.
+
+The Scenes page displays the final score, dimension scores, unresolved issues, and suggested fixes. Use **Re-analyze & review** to run the complete process again after changing the story. The API accepts `review_rounds` (1–5; default 5) on `/api/analyze`.
+
+A score of 100 is deliberately strict: every dimension must receive 10/10 and the final reviewer must report no issues. The score is an LLM editorial assessment, not an objective guarantee of story quality. Ollama may disagree with a human editor, and a result below 100 is not silently promoted to 100. Review/revision requires multiple Ollama calls and can take several minutes, especially with larger stories or local models.

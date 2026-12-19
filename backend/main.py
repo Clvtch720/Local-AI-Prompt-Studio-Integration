@@ -30,6 +30,7 @@ class AnalyzeRequest(BaseModel):
     visual_style: str = 'cinematic photorealism'
     resolution: str = '1080p'
     character_bible: str = ''
+    review_rounds: int = Field(default=5, ge=1, le=5)
 
 class ClipsRequest(BaseModel):
     scene: dict[str, Any]
@@ -101,37 +102,157 @@ async def models():
             return {'models':[m.get('name') for m in r.json().get('models',[])]}
     except Exception as exc: raise HTTPException(503, f'Unable to list Ollama models: {exc}')
 
+REVIEW_DIMENSIONS = {
+    'story_fidelity': 'Every scene is supported by the supplied story; no invented events or omitted essential beats.',
+    'causal_logic': 'Events follow a clear cause-and-effect chain; motivations and transitions make sense.',
+    'character_consistency': 'Character identities, knowledge, motivations, relationships, and wardrobe continuity remain consistent.',
+    'scene_purpose': 'Every scene has a distinct dramatic purpose and advances plot, character, atmosphere, or theme.',
+    'pacing': 'The sequence has appropriate escalation, breathing room, and variation; no rushed or padded scenes.',
+    'duration_fit': 'Each duration is plausible for the described action/dialogue and the total runtime is handled honestly.',
+    'continuity': 'Locations, time, props, character positions, and state changes are coherent between adjacent scenes.',
+    'visual_clarity': 'Scenes are concrete, filmable, visually specific, and suitable for video generation.',
+    'completeness': 'The beginning, development, turning points, climax, and ending are represented when present in the story.',
+    'scene_distinction': 'Scenes are not redundant, duplicated, or arbitrarily split; each has a clear boundary.'
+}
+
+
+def _score_review(review: dict[str, Any]) -> tuple[int, dict[str, int], list[Any]]:
+    raw = review.get('scores', {}) if isinstance(review, dict) else {}
+    scores: dict[str, int] = {}
+    for key in REVIEW_DIMENSIONS:
+        try:
+            scores[key] = max(0, min(10, int(round(float(raw.get(key, 0))))))
+        except (TypeError, ValueError):
+            scores[key] = 0
+    issues = review.get('issues', []) if isinstance(review, dict) else []
+    if not isinstance(issues, list):
+        issues = [{'severity': 'major', 'description': 'Reviewer returned an invalid issues list.'}]
+    score = int(round(sum(scores.values()) / len(REVIEW_DIMENSIONS) * 10))
+    # Perfect requires every dimension at 10 and no unresolved issues.
+    if any(v < 10 for v in scores.values()) or issues:
+        score = min(score, 99)
+    return score, scores, issues
+
+
 @app.post('/api/analyze')
 async def analyze(req: AnalyzeRequest):
-    system = '''You are a professional film writer, editor, storyboard artist and AI video prompt engineer. Return valid JSON only. Create a practical, filmable scene breakdown. Scene duration MUST be content-driven and varied, never divided evenly by scene count. Estimate how long each scene actually needs on screen based on the events, dialogue, action, emotional beats, pauses, transitions and visual complexity. A brief reveal or establishing shot may be short; dialogue, suspense, choreography or a multi-step action may need longer. Do not pad a simple scene just to make durations equal. Keep named characters visually consistent. Never change a character's clothing, hair, skin tone, age, facial features, or accessories unless the story explicitly requires a change. Keep scene descriptions filmable and specific.'''
+    system = '''You are a professional screenwriter, film editor, storyboard artist and AI video prompt engineer. Return valid JSON only. Build a practical, filmable scene breakdown. Scene duration is content-driven, never divided evenly by scene count. Preserve story facts and character identity. Never change clothing, hair, skin tone, age, facial features or accessories unless the story explicitly says so.'''
     target_seconds = int(round(req.duration_minutes * 60))
-    prompt = f'''Analyze this story and divide it into EXACTLY {req.scene_count} scenes. The requested total runtime is approximately {target_seconds} seconds ({req.duration_minutes} minutes); treat this as a target for the complete film, not a per-scene duration. Style: {req.visual_style}. Resolution: {req.resolution}. Character bible: {req.character_bible or 'Derive from story.'}
+    prompt = f'''Analyze this story and divide it into EXACTLY {req.scene_count} scenes. Requested runtime target: approximately {target_seconds} seconds. This is a target, not a requirement to pad the story. Style: {req.visual_style}. Resolution: {req.resolution}. Character bible: {req.character_bible or 'Derive only what the story supports.'}
 
-STORY:\n{req.story}
+STORY:
+{req.story}
 
-CRITICAL DURATION ALLOCATION RULES:
-1. Estimate each scene duration independently from its actual content. Do NOT assign the same duration to every scene and do NOT calculate target runtime divided by scene count.
-2. Give more time to substantial dialogue, emotional reactions, suspense, complex movement, choreography, reveals that need a visual hold, and multi-step actions. Give less time to simple transitions, establishing shots, brief reactions, and straightforward visual beats.
-3. Use plausible screen time. As a rough guide, spoken dialogue usually needs about 2-2.5 words per second, plus natural pauses and reactions. Action duration must allow the described action to be seen clearly rather than rushed.
-4. Make the scene durations meaningfully varied when the story content warrants it. Avoid arbitrary variation: every duration must be justified by the scene.
-5. Include a concise duration_reason for every scene explaining why that amount of screen time is appropriate.
-6. Make the sum of duration_seconds across scenes as close as practical to the requested total of {target_seconds} seconds. If the story's content genuinely cannot fill that runtime without padding, preserve natural pacing and report the realistic estimated_duration_seconds instead of stretching scenes unnaturally.
-7. Use positive integer seconds. Do not make every scene equal just to hit the target. estimated_duration_seconds must equal the sum of the scene durations.
+Rules:
+- Preserve every essential plot beat and the actual ending. Do not invent major events, motivations, relationships, dialogue, or facts.
+- Each scene must have a distinct dramatic purpose. Avoid duplicate scenes and arbitrary fragmentation.
+- Durations must be independently estimated from action, dialogue, emotional beats, pauses, suspense, transitions, and visual complexity. Never divide runtime evenly.
+- Dialogue generally needs about 2-2.5 spoken words/second plus pauses and reactions. Do not rush physical actions.
+- Do not pad to reach target runtime. If the requested runtime is incompatible with the story, prioritize natural pacing and report the actual sum.
+- Include duration_reason, story_beat (the story beat this scene serves), dramatic_purpose, and transition_from_previous for every scene.
+- Maintain chronology, locations, time, props, character knowledge, emotional states, and exact wardrobe consistency.
+- Make descriptions and actions concrete and filmable.
 
-Return JSON with keys title, logline, genre, estimated_duration_seconds, pacing_note, characters (array of objects with name, appearance, clothing, hair, accessories, consistency_rules), and scenes (array of EXACTLY {req.scene_count} objects with id, scene_number, title, duration_seconds, duration_reason, location, time_of_day, description, action, camera, lighting, mood, characters_present, continuity_notes, start_frame_prompt, negative_prompt). Include strong continuity notes and repeat exact wardrobe details where relevant.'''
+Return JSON keys: title, logline, genre, estimated_duration_seconds, pacing_note, characters (objects with name, appearance, clothing, hair, accessories, consistency_rules), scenes (EXACTLY {req.scene_count} objects with id, scene_number, title, story_beat, dramatic_purpose, duration_seconds, duration_reason, location, time_of_day, description, action, camera, lighting, mood, characters_present, continuity_notes, transition_from_previous, start_frame_prompt, negative_prompt).'''
     data = await ollama_chat(system, prompt)
     scenes = data.get('scenes', [])
-    if len(scenes) != req.scene_count: raise HTTPException(502, f'Model returned {len(scenes)} scenes; requested {req.scene_count}. Retry or use a model with stronger instruction following.')
+    if not isinstance(scenes, list) or len(scenes) != req.scene_count:
+        count = len(scenes) if isinstance(scenes, list) else 0
+        raise HTTPException(502, f'Model returned {count} scenes; requested {req.scene_count}. Retry or use a model with stronger instruction following.')
     for i, scene in enumerate(scenes, 1):
-        scene.setdefault('id', str(uuid.uuid4())); scene['scene_number'] = i
-        try:
-            scene['duration_seconds'] = max(1, int(round(float(scene.get('duration_seconds', 1)))))
-        except (TypeError, ValueError):
-            scene['duration_seconds'] = 1
-        scene.setdefault('duration_reason', 'Duration estimated from the scene content and pacing.')
+        if not isinstance(scene, dict):
+            raise HTTPException(502, f'Model returned an invalid scene at position {i}.')
+        scene.setdefault('id', str(uuid.uuid4()))
+        scene['scene_number'] = i
+        try: scene['duration_seconds'] = max(1, int(round(float(scene.get('duration_seconds', 1)))))
+        except (TypeError, ValueError): scene['duration_seconds'] = 1
+        scene.setdefault('duration_reason', 'Duration estimated from scene content and pacing.')
+        scene.setdefault('story_beat', '')
+        scene.setdefault('dramatic_purpose', '')
+        scene.setdefault('transition_from_previous', '')
+
+    history = []
+    reviewer_system = '''You are an independent, exceptionally strict screenplay script supervisor and story editor. You did NOT write the scene breakdown. Your job is to find flaws, not praise it. Return JSON only. Do not give 10/10 for vague, unsupported, incomplete, contradictory, repetitive, or merely plausible work. A score of 10 means no meaningful defect remains in that dimension. Identify concrete problems with scene numbers and explain why they conflict with the supplied story. Do not invent story facts. If no issue exists, use an empty issues array.'''
+    latest_review: dict[str, Any] = {}
+    for round_no in range(1, req.review_rounds + 1):
+        review_prompt = f'''Independently audit the story and current scene breakdown.
+
+ORIGINAL STORY:
+{req.story}
+
+CHARACTER BIBLE:
+{req.character_bible or 'No additional character bible supplied.'}
+
+REQUESTED SCENE COUNT: {req.scene_count}
+TARGET RUNTIME: {target_seconds} seconds (natural pacing takes priority over padding)
+
+CURRENT SCENES:
+{json.dumps(scenes, ensure_ascii=False)}
+
+Score each dimension from 0 to 10 using this rubric:
+{json.dumps(REVIEW_DIMENSIONS, ensure_ascii=False)}
+
+Check carefully for omitted story beats, invented facts, causal gaps, character/wardrobe drift, repeated scenes, confusing scene boundaries, implausible durations, rushed dialogue/action, padded runtime, missing climax/ending, and weak visual descriptions.
+Return JSON: {{"scores":{{{', '.join(json.dumps(k)+': 0' for k in REVIEW_DIMENSIONS)}}},"issues":[{{"severity":"critical|major|minor","scene_numbers":[1],"category":"...","description":"specific defect","suggested_fix":"specific correction"}}],"overall_assessment":"..."}}. Be rigorous and evidence-based.'''
+        latest_review = await ollama_chat(reviewer_system, review_prompt)
+        score, dimension_scores, issues = _score_review(latest_review)
+        history.append({'round': round_no, 'score': score, 'scores': dimension_scores, 'issue_count': len(issues)})
+        if score == 100 or round_no == req.review_rounds:
+            break
+        revision_system = '''You are a senior screenplay doctor revising a scene breakdown against a fixed source story. Return valid JSON only. Fix every issue that can be fixed without inventing story facts. Preserve exact scene count and natural content-driven durations. Do not make superficial edits merely to appear improved.'''
+        revision_prompt = f'''Revise the scene breakdown to fix the independent review findings.
+
+ORIGINAL STORY:
+{req.story}
+
+CHARACTER BIBLE:
+{req.character_bible or 'No additional character bible supplied.'}
+
+REVIEW SCORE: {score}/100
+DIMENSION SCORES: {json.dumps(dimension_scores)}
+REVIEW ISSUES: {json.dumps(issues, ensure_ascii=False)}
+
+CURRENT SCENES: {json.dumps(scenes, ensure_ascii=False)}
+
+Keep EXACTLY {req.scene_count} scenes. Preserve all story facts and the ending. Improve story fidelity, causal flow, distinct dramatic purpose, pacing, duration fit, continuity and filmability. Use unequal durations where the content requires it. Add/repair story_beat, dramatic_purpose, duration_reason, and transition_from_previous. Return JSON only with key scenes containing the revised scene array. Do not return commentary outside JSON.'''
+        revised = await ollama_chat(revision_system, revision_prompt)
+        revised_scenes = revised.get('scenes', []) if isinstance(revised, dict) else []
+        if not isinstance(revised_scenes, list) or len(revised_scenes) != req.scene_count:
+            break
+        valid = True
+        for i, scene in enumerate(revised_scenes, 1):
+            if not isinstance(scene, dict):
+                valid = False
+                break
+            scene.setdefault('id', scenes[i-1].get('id', str(uuid.uuid4())))
+            scene['scene_number'] = i
+            try: scene['duration_seconds'] = max(1, int(round(float(scene.get('duration_seconds', 1)))))
+            except (TypeError, ValueError): scene['duration_seconds'] = scenes[i-1]['duration_seconds']
+            scene.setdefault('duration_reason', 'Duration estimated from scene content and pacing.')
+        if not valid:
+            break
+        scenes = revised_scenes
+
+    # Audit the final scene version, not an earlier draft.
+    final_prompt = f'''Audit this FINAL scene breakdown against the ORIGINAL STORY. Apply the exact rubric and strict scoring rules. Story: {req.story}
+Character bible: {req.character_bible or 'None'}
+Scenes: {json.dumps(scenes, ensure_ascii=False)}
+Return JSON with scores for all dimensions ({', '.join(REVIEW_DIMENSIONS)}), issues array (empty only if no defects remain), and overall_assessment. Be strict; never award 10 without evidence.'''
+    latest_review = await ollama_chat(reviewer_system, final_prompt)
+    final_score, final_dimensions, final_issues = _score_review(latest_review)
     data['scenes'] = scenes
-    # Always report the actual sum of the returned scene timings.
     data['estimated_duration_seconds'] = sum(s['duration_seconds'] for s in scenes)
+    data['quality_review'] = {
+        'score': final_score,
+        'target_score': 100,
+        'passed': final_score == 100,
+        'dimensions': final_dimensions,
+        'issues': final_issues,
+        'overall_assessment': latest_review.get('overall_assessment', ''),
+        'rounds_completed': len(history) + 1,
+        'history': history,
+        'note': 'This is an Ollama-based editorial assessment, not an objective guarantee. A score below 100 means unresolved issues remain or the reviewer did not validate every rubric dimension at 10/10.'
+    }
     return data
 
 @app.post('/api/generate-clips')
