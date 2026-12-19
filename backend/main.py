@@ -1,5 +1,5 @@
 from __future__ import annotations
-import json, os, uuid, shutil
+import json, os, uuid, shutil, re
 from pathlib import Path
 from typing import Any
 import httpx
@@ -137,18 +137,33 @@ REVIEW_DIMENSIONS = {
 
 
 def _normalize_issues(issues: Any) -> list[dict[str, Any]]:
+    """Normalize common Ollama JSON variations without silently losing scene references."""
     if not isinstance(issues, list):
-        issues = [{'severity': 'major', 'observed_problem': 'Reviewer returned an invalid issues list.'}]
+        issues = [{'severity': 'major', 'observed_problem': 'Reviewer returned an invalid issues list.', 'scene_numbers': []}]
     normalized = []
     for raw in issues:
         if not isinstance(raw, dict):
             continue
         item = dict(raw)
-        item['scene_numbers'] = sorted({int(n) for n in (item.get('scene_numbers') or []) if str(n).isdigit()})
-        item['category'] = str(item.get('category') or 'general').strip()
+        raw_numbers = item.get('scene_numbers', item.get('affected_scenes', item.get('scenes', [])))
+        if isinstance(raw_numbers, (int, float)):
+            raw_numbers = [raw_numbers]
+        elif isinstance(raw_numbers, str):
+            raw_numbers = re.findall(r'(?i)(?:scene\s*)?(\d+)', raw_numbers)
+        elif not isinstance(raw_numbers, list):
+            raw_numbers = []
+        numbers = set()
+        for value in raw_numbers:
+            if isinstance(value, dict):
+                value = value.get('scene_number', value.get('number', ''))
+            match = re.search(r'\d+', str(value))
+            if match:
+                numbers.add(int(match.group(0)))
+        item['scene_numbers'] = sorted(numbers)
+        item['category'] = str(item.get('category') or item.get('type') or 'general').strip().casefold()
         item['description'] = str(item.get('observed_problem') or item.get('description') or item.get('problem') or 'The reviewer identified an issue but did not provide a description.')
         item['suggested_fix'] = str(item.get('exact_repair_instruction') or item.get('suggested_fix') or item.get('repair') or '')
-        item['evidence_from_story'] = str(item.get('evidence_from_story') or '')
+        item['evidence_from_story'] = str(item.get('evidence_from_story') or item.get('story_evidence') or '')
         normalized.append(item)
     return normalized
 
@@ -172,14 +187,19 @@ def _expand_issue_map(issues: list[dict[str, Any]]) -> dict[str, dict[str, Any]]
 
 
 def _score_review(review: dict[str, Any]) -> tuple[int, dict[str, int], list[Any]]:
-    raw = review.get('scores', {}) if isinstance(review, dict) else {}
+    raw = (review.get('scores') or review.get('dimension_scores') or review.get('rubric_scores') or {}) if isinstance(review, dict) else {}
+    if not raw and isinstance(review, dict):
+        raw = review
+    if isinstance(raw, list):
+        raw = {str(item.get('dimension', item.get('name', ''))).strip().casefold().replace(' ', '_'): item.get('score', 0) for item in raw if isinstance(item, dict)}
     scores: dict[str, int] = {}
     for key in REVIEW_DIMENSIONS:
+        value = raw.get(key, raw.get(key.replace('_', ' '), 0)) if isinstance(raw, dict) else 0
         try:
-            scores[key] = max(0, min(10, int(round(float(raw.get(key, 0))))))
+            scores[key] = max(0, min(10, int(round(float(value)))))
         except (TypeError, ValueError):
             scores[key] = 0
-    issues = _normalize_issues(review.get('issues', []) if isinstance(review, dict) else [])
+    issues = _normalize_issues((review.get('issues') or review.get('findings') or []) if isinstance(review, dict) else [])
     score = int(round(sum(scores.values()) / len(REVIEW_DIMENSIONS) * 10))
     if any(v < 10 for v in scores.values()) or issues:
         score = min(score, 99)
@@ -253,17 +273,27 @@ Check story fidelity, causal logic, character/wardrobe consistency, distinct sce
         current_map = _expand_issue_map(issues)
         prior_keys = set(previous_issue_map)
         current_keys = set(current_map)
+        has_unscoped = any(not issue.get('scene_numbers') for issue in issues)
         trend = {
             'new': [current_map[k] for k in sorted(current_keys - prior_keys)],
             'persisting': [current_map[k] for k in sorted(current_keys & prior_keys)],
-            'resolved': [previous_issue_map[k] for k in sorted(prior_keys - current_keys)],
+            # Never claim an earlier finding is resolved when this audit failed to
+            # attach scene numbers to one or more current findings.
+            'resolved': [] if has_unscoped else [previous_issue_map[k] for k in sorted(prior_keys - current_keys)],
+            'unscoped': [issue for issue in issues if not issue.get('scene_numbers')],
         }
         history.append({'round': round_no, 'stage': 'diagnosis', 'score': score, 'scores': dimension_scores, 'issue_count': len(issues), 'issues': issues, 'issue_trend': trend, 'flagged_scene_numbers': sorted({n for issue in issues for n in issue.get('scene_numbers', [])})})
         if score == 100 and not issues:
             previous_issue_map = {}
             break
+        # If the model reports a defect but cannot map it to a scene, stop safely.
+        # Keep previous findings unresolved instead of treating missing IDs as fixes.
+        if any(not issue.get('scene_numbers') for issue in issues):
+            stalled = True
+            history[-1]['repair_status'] = 'stopped: reviewer returned issue(s) without usable scene numbers; previous findings remain unresolved'
+            break
         previous_issue_map = current_map
-        affected_numbers = sorted({int(n) for issue in issues if isinstance(issue, dict) for n in (issue.get('scene_numbers') or []) if str(n).isdigit() and 1 <= int(n) <= len(scenes)})
+        affected_numbers = sorted({int(n) for issue in issues if isinstance(issue, dict) for n in (issue.get('scene_numbers') or []) if 1 <= int(n) <= len(scenes)})
         if not affected_numbers:
             stalled = True
             history[-1]['repair_status'] = 'stopped: reviewer did not identify valid affected scene numbers'
@@ -284,14 +314,21 @@ ONLY THESE SCENES MAY BE CHANGED:\n{json.dumps(targets, ensure_ascii=False)}
 Repair the exact defects. Keep the same number of target scenes, same scene_number and id, and retain sound content. Do not modify other scenes. Keep durations content-driven; do not force equal durations or pad runtime. Return {{"scenes":[repaired target scenes]}} only.'''
         budget = max(3000, min(9000, 1800 + len(targets) * 900))
         repaired = await ollama_chat(repair_system, repair_prompt, num_predict=budget, temperature=0.15)
-        repaired_scenes = repaired.get('scenes', []) if isinstance(repaired, dict) else []
+        repaired_scenes = repaired.get('scenes', repaired.get('repaired_scenes', [])) if isinstance(repaired, dict) else (repaired if isinstance(repaired, list) else [])
+        # One semantic retry: local models sometimes omit the scene_number field or
+        # wrap the array under a different key despite returning valid JSON.
+        if not isinstance(repaired_scenes, list) or len(repaired_scenes) != len(targets) or any(not isinstance(s, dict) for s in repaired_scenes):
+            retry_prompt = repair_prompt + f'''\n\nSTRICT OUTPUT RETRY: Your previous response did not contain exactly {len(targets)} scene objects. Return ONLY a JSON object with key "scenes". Include every target exactly once and copy its scene_number exactly: {[s['scene_number'] for s in targets]}. Do not add commentary.'''
+            repaired = await ollama_chat(repair_system, retry_prompt, num_predict=budget, temperature=0.1)
+            repaired_scenes = repaired.get('scenes', repaired.get('repaired_scenes', [])) if isinstance(repaired, dict) else (repaired if isinstance(repaired, list) else [])
         if not isinstance(repaired_scenes, list) or len(repaired_scenes) != len(targets) or any(not isinstance(s, dict) for s in repaired_scenes):
             stalled = True
-            history[-1]['repair_status'] = 'stopped: model returned an invalid targeted repair'
+            history[-1]['repair_status'] = 'stopped: repair model failed schema validation after one retry; original scenes preserved'
             break
         valid = True
         for old, new in zip(targets, repaired_scenes):
-            if str(new.get('scene_number')) != str(old.get('scene_number')):
+            returned_number = new.get('scene_number')
+            if returned_number not in (None, '') and str(returned_number) != str(old.get('scene_number')):
                 valid = False
                 break
             new['id'] = old.get('id', new.get('id', str(uuid.uuid4())))
@@ -330,6 +367,7 @@ Return JSON with scores for every dimension, issues array using severity, scene_
         'issues': final_issues,
         'overall_assessment': latest_review.get('overall_assessment', ''),
         'rounds_completed': len(history),
+        'final_audit_is_separate': True,
         'history': history,
         'flagged_scene_numbers': sorted({n for issue in final_issues for n in issue.get('scene_numbers', [])}),
         'stalled': stalled,
