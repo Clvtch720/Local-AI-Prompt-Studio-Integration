@@ -136,6 +136,41 @@ REVIEW_DIMENSIONS = {
 }
 
 
+def _normalize_issues(issues: Any) -> list[dict[str, Any]]:
+    if not isinstance(issues, list):
+        issues = [{'severity': 'major', 'observed_problem': 'Reviewer returned an invalid issues list.'}]
+    normalized = []
+    for raw in issues:
+        if not isinstance(raw, dict):
+            continue
+        item = dict(raw)
+        item['scene_numbers'] = sorted({int(n) for n in (item.get('scene_numbers') or []) if str(n).isdigit()})
+        item['category'] = str(item.get('category') or 'general').strip()
+        item['description'] = str(item.get('observed_problem') or item.get('description') or item.get('problem') or 'The reviewer identified an issue but did not provide a description.')
+        item['suggested_fix'] = str(item.get('exact_repair_instruction') or item.get('suggested_fix') or item.get('repair') or '')
+        item['evidence_from_story'] = str(item.get('evidence_from_story') or '')
+        normalized.append(item)
+    return normalized
+
+
+def _issue_keys(issue: dict[str, Any]) -> list[str]:
+    # Track each category/scene pair independently so a persistent issue on
+    # scenes 8 and 10 remains persistent even when scene 3 is newly flagged.
+    category = issue.get('category', 'general').casefold()
+    return [f'{category}|scene:{number}' for number in issue.get('scene_numbers', [])]
+
+
+def _expand_issue_map(issues: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    expanded: dict[str, dict[str, Any]] = {}
+    for issue in issues:
+        for key in _issue_keys(issue):
+            scene_number = int(key.rsplit(':', 1)[1])
+            item = dict(issue)
+            item['scene_numbers'] = [scene_number]
+            expanded[key] = item
+    return expanded
+
+
 def _score_review(review: dict[str, Any]) -> tuple[int, dict[str, int], list[Any]]:
     raw = review.get('scores', {}) if isinstance(review, dict) else {}
     scores: dict[str, int] = {}
@@ -144,11 +179,8 @@ def _score_review(review: dict[str, Any]) -> tuple[int, dict[str, int], list[Any
             scores[key] = max(0, min(10, int(round(float(raw.get(key, 0))))))
         except (TypeError, ValueError):
             scores[key] = 0
-    issues = review.get('issues', []) if isinstance(review, dict) else []
-    if not isinstance(issues, list):
-        issues = [{'severity': 'major', 'description': 'Reviewer returned an invalid issues list.'}]
+    issues = _normalize_issues(review.get('issues', []) if isinstance(review, dict) else [])
     score = int(round(sum(scores.values()) / len(REVIEW_DIMENSIONS) * 10))
-    # Perfect requires every dimension at 10 and no unresolved issues.
     if any(v < 10 for v in scores.values()) or issues:
         score = min(score, 99)
     return score, scores, issues
@@ -193,40 +225,53 @@ Return JSON keys: title, logline, genre, estimated_duration_seconds, pacing_note
         scene.setdefault('transition_from_previous', '')
 
     history = []
-    reviewer_system = '''You are an independent, exceptionally strict screenplay script supervisor and story editor. You did not write the scene breakdown. Diagnose defects only; never rewrite scenes during an audit. Return valid JSON only. Score honestly. A 10/10 means no meaningful defect remains. Every issue must identify affected scene numbers, category, evidence from the original story, observed problem, and an exact repair instruction. Do not invent story facts.'''
+    reviewer_system = '''You are an independent, exceptionally strict screenplay script supervisor and story editor. You did not write the scene breakdown. Diagnose defects only; never rewrite scenes during an audit. Return valid JSON only. Score honestly. A 10/10 means no meaningful defect remains. Every issue must identify affected scene numbers, category, evidence from the original story, observed_problem (a concise human-readable description), and exact_repair_instruction. Do not invent story facts.'''
     repair_system = '''You are a precise screenplay repair editor. Repair ONLY the supplied target scenes, using the original story as the immutable source of truth. Do not rewrite unaffected scenes or add unsupported story facts. Preserve each target scene's scene_number and id. Preserve exact character identity and wardrobe. Return valid JSON only as {"scenes":[...]} with exactly one repaired scene for each supplied target, in the same order.'''
     latest_review: dict[str, Any] = {}
     stalled = False
+    previous_issue_map: dict[str, dict[str, Any]] = {}
 
     def compact_scene(scene: dict[str, Any]) -> dict[str, Any]:
         fields = ('scene_number', 'title', 'story_beat', 'dramatic_purpose', 'duration_seconds', 'duration_reason', 'location', 'time_of_day', 'description', 'action', 'characters_present', 'continuity_notes', 'transition_from_previous')
         return {key: scene.get(key) for key in fields}
 
     def audit_prompt(round_no: int) -> str:
-        return f'''AUDIT ROUND {round_no}. Diagnose the current draft against the original story. Do not propose a wholesale rewrite.
+        previous = list(previous_issue_map.values())
+        return f'''AUDIT ROUND {round_no}. Independently diagnose the current draft against the original story. Do not rewrite scenes.
 ORIGINAL STORY:\n{req.story}
 CHARACTER BIBLE:\n{req.character_bible or 'No additional character bible supplied.'}
 REQUESTED SCENE COUNT: {req.scene_count}
 RUNTIME TARGET: {target_seconds} seconds; natural content-driven pacing takes priority.
 CURRENT SCENES:\n{json.dumps([compact_scene(s) for s in scenes], ensure_ascii=False)}
+PREVIOUS ROUND FINDINGS TO RECHECK (not automatically true; verify each against the current scene and story):\n{json.dumps(previous, ensure_ascii=False)}
 RUBRIC:\n{json.dumps(REVIEW_DIMENSIONS, ensure_ascii=False)}
-Check story fidelity, causal logic, character/wardrobe consistency, distinct scene purpose, pacing, duration fit, continuity, visual clarity, completeness, and scene distinction. Return JSON with scores for every rubric dimension (0-10), issues array, and overall_assessment. Each issue must contain severity, scene_numbers (one or more valid scene numbers), category, evidence_from_story, observed_problem, and exact_repair_instruction. If no defects remain, return an empty issues array. Do not list preferences as defects.'''
+Check story fidelity, causal logic, character/wardrobe consistency, distinct scene purpose, pacing, duration fit, continuity, visual clarity, completeness, and scene distinction. A previous finding is RESOLVED if the repaired scene now satisfies its exact instruction. Do not repeat a resolved finding just because the scene number was previously flagged. Do not invent a new defect merely because a scene was edited. Report only defects supported by direct evidence. Every issue must contain severity, valid scene_numbers, category, evidence_from_story, observed_problem, and exact_repair_instruction. If no defects remain, return an empty issues array.'''
 
     for round_no in range(1, req.review_rounds + 1):
         latest_review = await ollama_chat(reviewer_system, audit_prompt(round_no), num_predict=2200, temperature=0.1)
         score, dimension_scores, issues = _score_review(latest_review)
-        history.append({'round': round_no, 'stage': 'diagnosis', 'score': score, 'scores': dimension_scores, 'issue_count': len(issues), 'issues': issues})
+        current_map = _expand_issue_map(issues)
+        prior_keys = set(previous_issue_map)
+        current_keys = set(current_map)
+        trend = {
+            'new': [current_map[k] for k in sorted(current_keys - prior_keys)],
+            'persisting': [current_map[k] for k in sorted(current_keys & prior_keys)],
+            'resolved': [previous_issue_map[k] for k in sorted(prior_keys - current_keys)],
+        }
+        history.append({'round': round_no, 'stage': 'diagnosis', 'score': score, 'scores': dimension_scores, 'issue_count': len(issues), 'issues': issues, 'issue_trend': trend, 'flagged_scene_numbers': sorted({n for issue in issues for n in issue.get('scene_numbers', [])})})
         if score == 100 and not issues:
+            previous_issue_map = {}
             break
+        previous_issue_map = current_map
         affected_numbers = sorted({int(n) for issue in issues if isinstance(issue, dict) for n in (issue.get('scene_numbers') or []) if str(n).isdigit() and 1 <= int(n) <= len(scenes)})
         if not affected_numbers:
             stalled = True
             history[-1]['repair_status'] = 'stopped: reviewer did not identify valid affected scene numbers'
             break
-        issue_signature = json.dumps({'numbers': affected_numbers, 'issues': issues}, sort_keys=True, ensure_ascii=False)
+        issue_signature = json.dumps(sorted(current_map.keys()), ensure_ascii=False)
         if len(history) > 1 and history[-2].get('issue_signature') == issue_signature:
             stalled = True
-            history[-1]['repair_status'] = 'stopped: same unresolved diagnosis repeated'
+            history[-1]['repair_status'] = 'stopped: same issue categories and scene targets repeated after repair'
             break
         history[-1]['issue_signature'] = issue_signature
         targets = [s for s in scenes if int(s.get('scene_number', 0)) in affected_numbers]
@@ -286,6 +331,7 @@ Return JSON with scores for every dimension, issues array using severity, scene_
         'overall_assessment': latest_review.get('overall_assessment', ''),
         'rounds_completed': len(history),
         'history': history,
+        'flagged_scene_numbers': sorted({n for issue in final_issues for n in issue.get('scene_numbers', [])}),
         'stalled': stalled,
         'note': '100/100 is reported only when the final independent audit gives every dimension 10/10 and reports no issues. Repairs are limited to diagnosed scenes; unaffected scenes are preserved. This remains an Ollama-based editorial assessment, not an objective guarantee.'
     }
